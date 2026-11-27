@@ -153,3 +153,53 @@ def test_pattern_findet_auch_alte_topics(store):
 
     # Und das Limit muss ohne Pattern weiterhin greifen.
     assert len(store.list_topics(limit=5)) == 5
+
+
+# --- Retention-Fix 2026-11-27: WAL zaehlt nicht, kein VACUUM, WAL wird gekuerzt ---
+# Befund leitstand: DB 4,48 GB + WAL 6,15 GB > 10 GB Grenze -> stuendlich wurden die
+# aeltesten Nachrichten geloescht (Verlauf 20 statt 30 Tage). Ursache: die Groessen-
+# grenze zaehlte die WAL-Datei mit, und das VACUUM nach jedem Loeschen schrieb die
+# ganze DB durch die WAL, die nie gekuerzt wurde.
+
+import os
+
+
+def _fuellen(store, n=6000, groesse=900):
+    jetzt = time.time()
+    for i in range(n):
+        store.add_message(f"t/{i % 50}", b"x" * groesse, 0, False, False, ts=jetzt - i)
+
+
+def test_wal_zaehlt_nicht_fuer_die_groessengrenze(store):
+    _fuellen(store)
+    wal = os.path.getsize(str(store.pfad) + "-wal") / 1024 / 1024
+    assert wal > 1, "Vorbedingung: die WAL-Datei muss nennenswert gross sein"
+    grenze = store.nutz_mb() + 0.5          # Nutzdaten passen, Nutzdaten + WAL nicht
+    assert store.db_groesse_mb() > grenze   # Gegenprobe: der alte Massstab haette geloescht
+    b = store.aufraeumen(tage=30, max_mb=int(grenze) + 1)
+    assert b["nach_groesse"] == 0
+
+
+def test_groessengrenze_greift_weiter_bei_echten_nutzdaten(store):
+    """Muss-rot: die Notbremse darf durch den Fix nicht verschwinden."""
+    _fuellen(store)
+    b = store.aufraeumen(tage=30, max_mb=1)
+    assert b["nach_groesse"] > 0
+    assert store.nutz_mb() <= 1.0
+
+
+def test_wal_wird_nach_dem_aufraeumen_gekuerzt(store):
+    _fuellen(store)
+    store.aufraeumen(tage=30, max_mb=99999)
+    assert os.path.getsize(str(store.pfad) + "-wal") < 64 * 1024
+
+
+def test_geloeschte_zeilen_zaehlen_ohne_vacuum_nicht_mehr(store):
+    """Freie Seiten werden wiederverwendet; sie duerfen die Grenze nicht fuellen."""
+    jetzt = time.time()
+    for i in range(3000):
+        store.add_message("alt", b"x" * 900, 0, False, False, ts=jetzt - 40 * 86400 - i)
+    vorher = store.nutz_mb()
+    b = store.aufraeumen(tage=30, max_mb=99999)
+    assert b["nach_alter"] == 3000
+    assert store.nutz_mb() < vorher / 2

@@ -26,6 +26,8 @@ def retention_schleife(cfg: Config, store) -> None:
                       f"{cfg.retention_tage} Tage, {b['nach_groesse']} wegen Groesse; "
                       f"{b['db_mb_vorher']} -> {b['db_mb_nachher']} MB; "
                       f"aeltester Rest {b['aeltester_rest']}", file=sys.stderr)
+            if b.get("checkpoint_busy"):
+                print("[mqtt-mcp] WAL-Checkpoint busy (Leser aktiv) — naechster Lauf", file=sys.stderr)
         except Exception as e:  # noqa: BLE001
             print(f"[mqtt-mcp] Retention fehlgeschlagen: {e}", file=sys.stderr)
         time.sleep(3600)

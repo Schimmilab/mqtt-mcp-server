@@ -576,15 +576,33 @@ class Store:
                 gesamt += p.stat().st_size
         return gesamt / 1024 / 1024
 
+    def nutz_mb(self) -> float:
+        """Belegte Seiten der Datenbank (ohne Freiliste, ohne WAL) — Massstab der Groessengrenze.
+
+        27.11.2026: Die Grenze zaehlte DB + WAL. Auf leitstand stand die WAL bei 6,15 GB
+        (groesser als die DB mit 4,48 GB), dadurch griff die Notbremse stuendlich und der
+        Verlauf schrumpfte auf 20 statt 30 Tage. Die WAL ist ein Zwischenpuffer, keine
+        Datenmenge; freie Seiten werden von SQLite wiederverwendet.
+        """
+        with self._lock:
+            ps = self._db.execute("PRAGMA page_size").fetchone()[0]
+            pc = self._db.execute("PRAGMA page_count").fetchone()[0]
+            fl = self._db.execute("PRAGMA freelist_count").fetchone()[0]
+        return ps * (pc - fl) / 1024 / 1024
+
     # ----------------------------------------------------------------- retention
 
     def aufraeumen(self, tage: int, max_mb: int) -> dict:
-        """Loescht nach Alter, danach notfalls nach Groesse.
+        """Loescht nach Alter, danach notfalls nach Groesse (Nutzdaten), kuerzt danach die WAL.
 
         Gibt IMMER zurueck, was weggeworfen wurde — stilles Loeschen wuerde die
         Frage 'seit wann meldet der nicht mehr?' unbemerkt unbeantwortbar machen.
+
+        ⛔ Kein VACUUM mehr (27.11.2026): Im WAL-Modus schrieb es nach jedem Loeschen die
+        ganze DB (4,5 GB) durch die WAL. Freie Seiten werden ohnehin wiederverwendet.
         """
-        bericht = {"nach_alter": 0, "nach_groesse": 0, "aeltester_rest": None, "db_mb_vorher": round(self.db_groesse_mb(), 1)}
+        bericht = {"nach_alter": 0, "nach_groesse": 0, "aeltester_rest": None,
+                   "db_mb_vorher": round(self.nutz_mb(), 1)}
         grenze = time.time() - tage * 86400
         with self._lock:
             cur = self._db.execute("DELETE FROM messages WHERE ts < ?", (grenze,))
@@ -594,7 +612,7 @@ class Store:
 
         # Notbremse: ein Amok-Publisher kann die Zeitregel wirkungslos machen.
         runden = 0
-        while self.db_groesse_mb() > max_mb and runden < 50:
+        while self.nutz_mb() > max_mb and runden < 50:
             with self._lock:
                 cur = self._db.execute(
                     "DELETE FROM messages WHERE id IN"
@@ -605,12 +623,16 @@ class Store:
                 break
             runden += 1
 
-        if bericht["nach_alter"] or bericht["nach_groesse"]:
-            with self._lock:
-                self._db.execute("VACUUM")
+        with self._lock:
+            # TRUNCATE setzt die WAL-Datei auf 0. Haelt ein Leser (MCP im Nur-Lesen-Modus)
+            # gerade eine Transaktion, meldet SQLite busy=1 — dann im naechsten Lauf.
+            busy, _, _ = self._db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+            bericht["checkpoint_busy"] = bool(busy)
+            if bericht["nach_alter"] or bericht["nach_groesse"]:
                 r = self._db.execute("SELECT MIN(ts) FROM messages").fetchone()
-            bericht["aeltester_rest"] = _iso(r[0]) if r and r[0] else None
-        bericht["db_mb_nachher"] = round(self.db_groesse_mb(), 1)
+                bericht["aeltester_rest"] = _iso(r[0]) if r and r[0] else None
+        bericht["db_mb_nachher"] = round(self.nutz_mb(), 1)
+        bericht["datei_mb"] = round(self.db_groesse_mb(), 1)
         return bericht
 
     def close(self) -> None:
